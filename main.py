@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QMessageBox, QStatusBar, QTableWidget, QTableWidgetItem,
     QHeaderView, QDialog, QFormLayout, QDialogButtonBox,
     QScrollArea, QSizePolicy, QFrame, QSplitter,
+    QListWidget, QListWidgetItem,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRect, QPoint, QSize, QTimer
 from PyQt5.QtGui import (
@@ -28,6 +29,7 @@ from translator import DeepSeekTranslator
 from img_builder import ImageBuilder, TextRenderer
 from utils.config import load_config, save_config, get_env_api_key
 from utils.constants import SUPPORTED_IMAGE_FORMATS
+from utils.history import load_history, add_entry
 from utils.logger import get_logger
 
 logger = get_logger()
@@ -63,7 +65,7 @@ C_BOX_COLORS = [
 C_BOX_HIGHLIGHT = QColor(195, 155, 105, 200)
 C_BOX_HOVER = QColor(195, 155, 105, 140)
 
-SIDEBAR_W = 110
+SIDEBAR_W = 150
 PANEL_W = 420
 
 STYLE = f"""
@@ -455,7 +457,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Comic OCR Translator")
         self.setMinimumSize(1100, 650)
-        self.resize(1600, 880)
+        self.resize(1680, 900)
 
         self.config = load_config()
         self.image_path = ""
@@ -516,54 +518,86 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(SIDEBAR_W)
         sidebar.setStyleSheet(f"background: {C_SIDEBAR}; border: none;")
         sl = QVBoxLayout(sidebar)
-        sl.setContentsMargins(8, 14, 8, 14)
-        sl.setSpacing(6)
+        sl.setContentsMargins(10, 16, 10, 16)
+        sl.setSpacing(8)
 
         btn_style = f"""
             QPushButton {{
-                background: {C_SIDEBAR_BTN}; border: none; border-radius: 6px;
-                color: #c5c0b8; font-size: 12px; padding: 9px 8px; text-align: left;
+                background: {C_SIDEBAR_BTN}; border: none; border-radius: 8px;
+                color: #d0cbc4; font-size: 13px; padding: 11px 10px;
+                text-align: left;
             }}
             QPushButton:hover {{ background: {C_SIDEBAR_BTN_HOVER}; color: #fff; }}
         """
         primary_style = f"""
             QPushButton {{
-                background: {C_SIDEBAR_PRIMARY}; border: none; border-radius: 8px;
-                color: #fff; font-size: 14px; font-weight: bold;
-                padding: 14px 10px;
+                background: #c97a4a; border: none; border-radius: 10px;
+                color: #fff; font-size: 15px; font-weight: bold;
+                padding: 16px 10px;
             }}
-            QPushButton:hover {{ background: {C_SIDEBAR_PRIMARY_HOVER}; }}
+            QPushButton:hover {{ background: #d48a58; }}
         """
 
         self.btn_open = QPushButton("选择图片")
+        self.btn_open.setCursor(Qt.PointingHandCursor)
         self.btn_open.setStyleSheet(btn_style)
         self.btn_open.clicked.connect(self._open_image)
         sl.addWidget(self.btn_open)
 
-        self.btn_paste = QPushButton("从剪贴板粘贴")
+        self.btn_paste = QPushButton("粘贴图片")
+        self.btn_paste.setCursor(Qt.PointingHandCursor)
         self.btn_paste.setStyleSheet(btn_style)
         self.btn_paste.clicked.connect(self._paste_from_clipboard)
         sl.addWidget(self.btn_paste)
 
-        sl.addSpacing(12)
+        sl.addSpacing(16)
 
         self.btn_process = QPushButton("开始处理")
+        self.btn_process.setCursor(Qt.PointingHandCursor)
         self.btn_process.setStyleSheet(primary_style)
         self.btn_process.clicked.connect(self._start_processing)
         sl.addWidget(self.btn_process)
 
-        sl.addStretch()
+        sl.addSpacing(20)
 
         self.btn_export = QPushButton("导出文本")
+        self.btn_export.setCursor(Qt.PointingHandCursor)
         self.btn_export.setStyleSheet(btn_style)
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._export_text)
         sl.addWidget(self.btn_export)
 
         self.btn_settings = QPushButton("设置")
+        self.btn_settings.setCursor(Qt.PointingHandCursor)
         self.btn_settings.setStyleSheet(btn_style)
         self.btn_settings.clicked.connect(self._show_settings)
         sl.addWidget(self.btn_settings)
+
+        # --- 历史记录 ---
+        hist_label = QLabel("历史记录")
+        hist_label.setStyleSheet(f"color: {C_HINT}; font-size: 11px; padding: 4px 6px 0 6px;")
+        sl.addWidget(hist_label)
+
+        self.history_list = QListWidget()
+        self.history_list.setStyleSheet(f"""
+            QListWidget {{
+                background: transparent; border: none; color: #b5b0a8;
+                font-size: 11px;
+            }}
+            QListWidget::item {{
+                padding: 5px 6px; border-radius: 4px;
+            }}
+            QListWidget::item:hover {{
+                background: {C_SIDEBAR_BTN_HOVER}; color: #fff;
+            }}
+            QListWidget::item:selected {{
+                background: {C_SIDEBAR_PRIMARY}; color: #fff;
+            }}
+        """)
+        self.history_list.itemClicked.connect(self._on_history_clicked)
+        sl.addWidget(self.history_list, 1)
+
+        self._refresh_history_list()
 
         root.addWidget(sidebar)
 
@@ -829,6 +863,10 @@ class MainWindow(QMainWindow):
         self.image_preview.set_results(boxes, self.translations)
         self._update_table()
 
+        # 保存到历史记录
+        add_entry(self.image_path, self.ocr_results, self.translations)
+        self._refresh_history_list()
+
     def _on_error(self, msg):
         self._processing = False
         self.btn_process.setEnabled(True)
@@ -878,6 +916,35 @@ class MainWindow(QMainWindow):
         if token:
             self.ocr_client = PaddleOCRCloudClient(token=token)
             self.ocr_ready = True
+
+    # ==================== 历史记录 ====================
+
+    def _refresh_history_list(self):
+        self.history_list.clear()
+        for entry in load_history():
+            item = QListWidgetItem(entry.get("image_name", "?"))
+            item.setData(Qt.UserRole, entry)
+            self.history_list.addItem(item)
+
+    def _on_history_clicked(self, item: QListWidgetItem):
+        entry = item.data(Qt.UserRole)
+        if not entry:
+            return
+        img_path = entry.get("image_path", "")
+        if not os.path.exists(img_path):
+            QMessageBox.warning(self, "提示", "图片文件已不存在")
+            return
+
+        self.image_path = img_path
+        self.ocr_results = entry.get("ocr_results", [])
+        self.translations = entry.get("translations", [])
+
+        self.image_preview.set_image(img_path)
+        boxes = [r['bbox'] for r in self.ocr_results]
+        self.image_preview.set_results(boxes, self.translations)
+        self._update_table()
+        self.btn_export.setEnabled(True)
+        self.hint_bar.setText(f"历史记录: {os.path.basename(img_path)}")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

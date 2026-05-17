@@ -6,3 +6,5 @@ _temp_preview.png
 _ocr_test_results.json
 _test_output.png
 output/
+build/
+dist/
