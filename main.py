@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -10,14 +11,14 @@ except ImportError:
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QFileDialog, QProgressBar, QGroupBox,
-    QSpinBox, QDoubleSpinBox, QTabWidget, QSplitter, QLineEdit,
+    QPushButton, QLabel, QFileDialog, QProgressBar, QLineEdit,
     QMessageBox, QStatusBar, QTableWidget, QTableWidgetItem,
-    QHeaderView, QComboBox, QScrollArea,
+    QHeaderView, QDialog, QFormLayout, QDialogButtonBox,
+    QScrollArea, QSizePolicy, QFrame,
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRect, QPoint, QTimer
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRect, QPoint, QSize, QTimer
 from PyQt5.QtGui import (
-    QPixmap, QFont, QPainter, QPen, QColor, QBrush, QImage,
+    QPixmap, QFont, QPainter, QPen, QColor, QBrush, QCursor,
 )
 
 from PIL import Image
@@ -31,56 +32,153 @@ from utils.logger import get_logger
 
 logger = get_logger()
 
-# 每个文字块的边框颜色（循环使用）
-BOX_COLORS = [
-    QColor(220, 50, 50, 180),
-    QColor(50, 150, 220, 180),
-    QColor(50, 180, 80, 180),
-    QColor(220, 160, 30, 180),
-    QColor(160, 50, 200, 180),
-    QColor(30, 180, 180, 180),
-    QColor(220, 90, 130, 180),
-    QColor(100, 140, 60, 180),
+# ==================== 低饱和度配色方案 ====================
+
+C_SIDEBAR = "#323840"
+C_SIDEBAR_BTN = "#4a5460"
+C_SIDEBAR_BTN_HOVER = "#5d6875"
+C_SIDEBAR_PRIMARY = "#8b9aab"
+C_SIDEBAR_PRIMARY_HOVER = "#a0b0c0"
+
+C_MAIN_BG = "#f3efe7"
+C_MAIN_BORDER = "#d5cfc3"
+
+C_PANEL_BG = "#ede6db"
+C_PANEL_ACCENT = "#c4a882"
+
+C_TEXT = "#2b2218"           # 深褐色，高对比
+C_TEXT_SECONDARY = "#5c4f3e"  # 次要文字
+C_HINT = "#8c7b65"            # 提示文字
+
+C_BOX_COLORS = [
+    QColor(190, 130, 110, 170),
+    QColor(120, 140, 170, 170),
+    QColor(110, 155, 130, 170),
+    QColor(200, 155, 110, 170),
+    QColor(150, 120, 170, 170),
+    QColor(100, 160, 170, 170),
+    QColor(180, 120, 140, 170),
+    QColor(130, 145, 120, 170),
 ]
-HIGHLIGHT_COLOR = QColor(255, 220, 40, 220)
-BOX_LINE_WIDTH = 2
+C_BOX_HIGHLIGHT = QColor(195, 155, 105, 200)
+C_BOX_HOVER = QColor(195, 155, 105, 140)
+
+SIDEBAR_W = 130
+PANEL_W = 360
+
+STYLE = f"""
+QMainWindow {{
+    background-color: {C_SIDEBAR};
+}}
+QWidget {{
+    font-family: "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    font-size: 14px;
+    color: {C_TEXT};
+}}
+"""
 
 
-# ==================== 带框图片预览组件 ====================
+# ==================== 设置弹窗 ====================
+
+class SettingsDialog(QDialog):
+    def __init__(self, config: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("设置")
+        self.setMinimumWidth(460)
+        self.setStyleSheet(f"""
+            QDialog {{ background: {C_MAIN_BG}; }}
+            QLabel {{ color: {C_TEXT}; font-size: 12px; }}
+            QLineEdit {{
+                padding: 6px 10px; border: 1px solid {C_MAIN_BORDER};
+                border-radius: 4px; background: white;
+            }}
+            QLineEdit:focus {{ border-color: {C_PANEL_ACCENT}; }}
+        """)
+        self.config = config
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.Password)
+        self.token_edit.setPlaceholderText("从 AI Studio 获取")
+        self.token_edit.setText(
+            config.get("ocr_cloud_token", "") or os.getenv("PADDLEOCR_TOKEN", "")
+        )
+        form.addRow("PaddleOCR Token:", self.token_edit)
+
+        self.api_key_edit = QLineEdit()
+        self.api_key_edit.setEchoMode(QLineEdit.Password)
+        self.api_key_edit.setPlaceholderText("DeepSeek API Key")
+        self.api_key_edit.setText(
+            config.get("deepseek_api_key", "") or get_env_api_key()
+        )
+        form.addRow("DeepSeek API Key:", self.api_key_edit)
+
+        layout.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._save_and_accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def _save_and_accept(self):
+        self.config["ocr_cloud_token"] = self.token_edit.text()
+        self.config["deepseek_api_key"] = self.api_key_edit.text()
+        save_config(self.config)
+        self.accept()
+
+
+# ==================== 带框图片预览 ====================
 
 class ImagePreviewWidget(QWidget):
-    """图片预览 + OCR 文字框叠加 + 鼠标交互"""
-
-    hovered = pyqtSignal(int)       # 鼠标悬停在某个框上
-    unhovered = pyqtSignal()        # 鼠标离开所有框
+    hovered = pyqtSignal(int, str)   # idx, translation text
+    unhovered = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
         self._pixmap = None
-        self._scaled_pixmap = None
-        self._boxes = []          # [(x1,y1,x2,y2), ...] 原始坐标
-        self._scaled_boxes = []   # 缩放后的屏幕坐标
+        self._scaled = None
+        self._boxes = []
+        self._scaled_boxes = []
+        self._translations = []
         self._hovered_idx = -1
         self._highlight_idx = -1
-        self._image_offset = QPoint(0, 0)
+        self._offset = QPoint(0, 0)
         self._scale = 1.0
-        self.setMinimumWidth(400)
-        self.setStyleSheet("background-color: #f0f0f0; border: 1px solid #ccc;")
+        self._processing = False
+
+        # 缩放平移
+        self._zoom = 1.0
+        self._pan = QPoint(0, 0)
+        self._panning = False
+        self._pan_start = QPoint(0, 0)
+        self._pan_offset_start = QPoint(0, 0)
+
+        self.setMinimumSize(400, 300)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def set_processing(self, v: bool):
+        self._processing = v
+        self.update()
 
     def set_image(self, path: str):
         self._pixmap = QPixmap(path)
         self._boxes = []
         self._scaled_boxes = []
+        self._translations = []
         self._hovered_idx = -1
         self._highlight_idx = -1
-        self._update_scaled()
+        self._zoom = 1.0
+        self._pan = QPoint(0, 0)
+        self._recalc()
         self.update()
 
-    def set_boxes(self, boxes: list):
-        """设置文字框（原始图像坐标）"""
+    def set_results(self, boxes: list, translations: list):
         self._boxes = boxes
-        self._update_scaled()
+        self._translations = translations
+        self._recalc()
         self.update()
 
     def highlight_box(self, idx: int):
@@ -91,91 +189,206 @@ class ImagePreviewWidget(QWidget):
         self._highlight_idx = -1
         self.update()
 
-    def _update_scaled(self):
+    def _recalc(self):
         if self._pixmap is None or self._pixmap.isNull():
             return
-        pw = self.width() - 4
-        ph = self.height() - 4
-        scaled = self._pixmap.scaled(pw, ph, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self._scaled_pixmap = scaled
+        m = 20
+        pw = max(1, self.width() - m * 2)
+        ph = max(1, self.height() - m * 2)
+        self._base_scale = min(pw / self._pixmap.width(), ph / self._pixmap.height())
+        self._scale = self._base_scale * self._zoom
 
-        self._scale = scaled.width() / self._pixmap.width()
-        ox = (self.width() - scaled.width()) // 2
-        oy = (self.height() - scaled.height()) // 2
-        self._image_offset = QPoint(ox, oy)
+        tw = int(self._pixmap.width() * self._scale)
+        th = int(self._pixmap.height() * self._scale)
+        self._scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+        ox = (self.width() - tw) // 2 + self._pan.x()
+        oy = (self.height() - th) // 2 + self._pan.y()
+        self._offset = QPoint(ox, oy)
 
         self._scaled_boxes = []
         for bbox in self._boxes:
             x1, y1, x2, y2 = bbox
-            sx1 = int(x1 * self._scale) + ox
-            sy1 = int(y1 * self._scale) + oy
-            sx2 = int(x2 * self._scale) + ox
-            sy2 = int(y2 * self._scale) + oy
-            self._scaled_boxes.append((sx1, sy1, sx2, sy2))
+            self._scaled_boxes.append((
+                int(x1 * self._scale) + ox, int(y1 * self._scale) + oy,
+                int(x2 * self._scale) + ox, int(y2 * self._scale) + oy,
+            ))
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(C_MAIN_BG))
 
-        # 背景
-        painter.fillRect(self.rect(), QColor(240, 240, 240))
-
-        if self._scaled_pixmap is None:
-            painter.setPen(QColor(150, 150, 150))
-            painter.drawText(
-                self.rect(), Qt.AlignCenter, "请选择一张图片（Ctrl+V 可从剪贴板粘贴）"
-            )
+        if self._processing:
+            p.setPen(QColor(C_HINT))
+            p.drawText(self.rect(), Qt.AlignCenter, "处理中...")
             return
 
-        # 绘制图片
-        painter.drawPixmap(self._image_offset, self._scaled_pixmap)
+        if self._scaled is None:
+            p.setPen(QColor(C_HINT))
+            p.drawText(self.rect(), Qt.AlignCenter, "图片将在此处显示\n滚轮缩放 · 拖拽平移 · 双击还原")
+            return
 
-        # 绘制文字框
+        # 图片阴影
+        shadow = QRect(
+            self._offset.x() + 2, self._offset.y() + 2,
+            self._scaled.width(), self._scaled.height(),
+        )
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 20))
+        p.drawRoundedRect(shadow, 4, 4)
+
+        # 图片
+        p.drawPixmap(self._offset, self._scaled)
+
+        # 文字框
         for i, (sx1, sy1, sx2, sy2) in enumerate(self._scaled_boxes):
-            rect = QRect(sx1, sy1, sx2 - sx1, sy2 - sy1)
-
+            r = QRect(sx1, sy1, sx2 - sx1, sy2 - sy1)
             is_hovered = (i == self._hovered_idx)
-            is_highlighted = (i == self._highlight_idx)
+            is_hl = (i == self._highlight_idx)
 
-            if is_hovered or is_highlighted:
-                # 高亮填充
-                painter.setBrush(QBrush(QColor(255, 255, 0, 60)))
-                painter.setPen(QPen(HIGHLIGHT_COLOR, 3))
+            if is_hovered or is_hl:
+                p.setPen(QPen(C_BOX_HIGHLIGHT, 3))
+                p.setBrush(QBrush(C_BOX_HOVER))
             else:
-                color = BOX_COLORS[i % len(BOX_COLORS)]
-                painter.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 25)))
-                painter.setPen(QPen(color, BOX_LINE_WIDTH))
-
-            painter.drawRect(rect)
+                c = C_BOX_COLORS[i % len(C_BOX_COLORS)]
+                p.setPen(QPen(c, 2))
+                p.setBrush(QBrush(QColor(c.red(), c.green(), c.blue(), 30)))
+            p.drawRoundedRect(r, 4, 4)
 
             # 序号标签
             label = str(i + 1)
-            painter.setPen(Qt.white)
-            painter.setBrush(QBrush(QColor(40, 40, 40, 220)))
-            fm = painter.fontMetrics()
+            p.setPen(Qt.white)
+            p.setBrush(QBrush(QColor(60, 55, 50, 210)))
+            fm = p.fontMetrics()
             lw = fm.horizontalAdvance(label) + 8
             lh = fm.height() + 2
-            painter.drawRoundedRect(sx1, sy1 - lh, lw, lh, 3, 3)
-            painter.drawText(sx1 + 4, sy1 - 3, label)
+            lr = QRect(sx1, sy1 - lh, lw, lh)
+            p.drawRoundedRect(lr, 3, 3)
+            p.drawText(lr, Qt.AlignCenter, label)
+
+        # hover 气泡
+        if self._hovered_idx >= 0 and self._hovered_idx < len(self._translations):
+            trans = self._translations[self._hovered_idx]
+            if trans:
+                self._draw_tooltip(p, trans)
+
+        # 缩放指示器
+        if self._zoom != 1.0:
+            p.setPen(QColor(C_HINT))
+            p.setFont(QFont("Microsoft YaHei", 10))
+            p.drawText(self.rect().adjusted(8, 8, -8, -8),
+                       Qt.AlignBottom | Qt.AlignRight,
+                       f"{int(self._zoom * 100)}%")
+
+    def _draw_tooltip(self, p: QPainter, text: str):
+        cursor_pos = self.mapFromGlobal(QCursor.pos())
+        x, y = cursor_pos.x() + 14, cursor_pos.y() + 14
+
+        font = QFont("Microsoft YaHei", 16)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        max_w = min(fm.horizontalAdvance(text) + 24, 360)
+        avg_cw = max(1, fm.horizontalAdvance("あ"))
+        chars_per_line = max(1, int((max_w - 16) / avg_cw))
+        wrapped = ""
+        line = ""
+        for ch in text:
+            if len(line) >= chars_per_line:
+                wrapped += line + "\n"
+                line = ch
+            else:
+                line += ch
+        wrapped += line
+
+        lines = wrapped.split("\n")
+        lh = fm.height() + 2
+        total_h = lh * len(lines) + 12
+        actual_w = min(max(fm.horizontalAdvance(l) for l in lines) + 16, max_w)
+
+        if x + actual_w > self.width() - 6:
+            x = cursor_pos.x() - actual_w - 14
+        if y + total_h > self.height() - 6:
+            y = cursor_pos.y() - total_h - 14
+
+        r = QRect(x, y, actual_w, total_h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(48, 42, 34, 230)))
+        p.drawRoundedRect(r, 6, 6)
+        p.setPen(QColor(255, 255, 255))
+        p.setFont(font)
+        y0 = y + lh - 2
+        for line in lines:
+            p.drawText(x + 8, y0, line)
+            y0 += lh
+
 
     def mouseMoveEvent(self, event):
-        old_idx = self._hovered_idx
-        self._hovered_idx = -1
+        if self._panning:
+            delta = event.pos() - self._pan_start
+            self._pan = QPoint(
+                self._pan_offset_start.x() + delta.x(),
+                self._pan_offset_start.y() + delta.y(),
+            )
+            self._recalc()
+            self.update()
+            return
 
+        old = self._hovered_idx
+        self._hovered_idx = -1
         pos = event.pos()
         for i, (sx1, sy1, sx2, sy2) in enumerate(self._scaled_boxes):
             if sx1 <= pos.x() <= sx2 and sy1 <= pos.y() <= sy2:
                 self._hovered_idx = i
                 break
-
-        if self._hovered_idx != old_idx:
+        if self._hovered_idx != old:
             if self._hovered_idx >= 0:
-                self.hovered.emit(self._hovered_idx)
+                trans = self._translations[self._hovered_idx] if self._hovered_idx < len(self._translations) else ""
+                self.hovered.emit(self._hovered_idx, trans)
             else:
                 self.unhovered.emit()
+        if self._hovered_idx >= 0:
             self.update()
-
         super().mouseMoveEvent(event)
+
+    # ---- 缩放平移 ----
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._panning = True
+            self._pan_start = event.pos()
+            self._pan_offset_start = QPoint(self._pan.x(), self._pan.y())
+            self.setCursor(Qt.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._panning:
+            self._panning = False
+            self.setCursor(Qt.ArrowCursor)
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        old_zoom = self._zoom
+        delta = event.angleDelta().y() / 120.0
+        self._zoom = max(0.3, min(5.0, self._zoom * (1.0 + delta * 0.35)))
+        if old_zoom != self._zoom:
+            mp = event.pos()
+            cx, cy = self.width() / 2, self.height() / 2
+            ratio = self._zoom / old_zoom
+            self._pan = QPoint(
+                int(ratio * self._pan.x() + (ratio - 1) * (mp.x() - cx)),
+                int(ratio * self._pan.y() + (ratio - 1) * (mp.y() - cy)),
+            )
+        self._recalc()
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._zoom = 1.0
+            self._pan = QPoint(0, 0)
+            self._recalc()
+            self.update()
+        super().mouseDoubleClickEvent(event)
 
     def leaveEvent(self, event):
         if self._hovered_idx >= 0:
@@ -186,7 +399,7 @@ class ImagePreviewWidget(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._update_scaled()
+        self._recalc()
 
 
 # ==================== 后台处理线程 ====================
@@ -195,7 +408,6 @@ class ProcessingThread(QThread):
     progress = pyqtSignal(str)
     finished = pyqtSignal(object)
     error = pyqtSignal(str)
-    step_progress = pyqtSignal(int, int)
 
     def __init__(self, image_path, ocr_client, translator, renderer):
         super().__init__()
@@ -211,19 +423,14 @@ class ProcessingThread(QThread):
             if not ocr_results:
                 self.error.emit("OCR 未检测到任何文字")
                 return
-            self.step_progress.emit(1, 3)
 
             texts = [item['text'] for item in ocr_results]
             self.progress.emit(f"正在翻译 {len(texts)} 段文字...")
             translations = self.translator.translate_batch(texts)
-            self.step_progress.emit(2, 3)
 
             self.progress.emit("正在生成译文图片...")
             canvas = ImageBuilder.from_image(self.image_path)
-            canvas = self.renderer.draw_texts_from_ocr(
-                canvas, ocr_results, translations,
-            )
-            self.step_progress.emit(3, 3)
+            canvas = self.renderer.draw_texts_from_ocr(canvas, ocr_results, translations)
 
             self.progress.emit("处理完成！")
             self.finished.emit({
@@ -231,7 +438,6 @@ class ProcessingThread(QThread):
                 'translations': translations,
                 'canvas': canvas,
             })
-
         except Exception as e:
             logger.exception("处理失败")
             self.error.emit(str(e))
@@ -242,14 +448,16 @@ class ProcessingThread(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Comic OCR Translator - 日漫 OCR 翻译工具")
-        self.setMinimumSize(1400, 800)
+        self.setWindowTitle("Comic OCR Translator")
+        self.setMinimumSize(1100, 650)
+        self.resize(1500, 840)
 
         self.config = load_config()
         self.image_path = ""
-        self.canvas = None
         self.ocr_results = []
         self.translations = []
+        self.canvas = None
+        self._processing = False
 
         self._init_modules()
         self._init_ui()
@@ -264,242 +472,272 @@ class MainWindow(QMainWindow):
 
     def _init_ocr(self):
         try:
-            token = (
-                self.config.get("ocr_cloud_token", "")
-                or os.getenv("PADDLEOCR_TOKEN", "")
-            )
-            if token:
-                self.ocr_client = PaddleOCRCloudClient(token=token)
-                self.ocr_status = "ready"
-            else:
-                self.ocr_client = PaddleOCRCloudClient(token="")
-                self.ocr_status = "unconfigured"
+            token = self.config.get("ocr_cloud_token", "") or os.getenv("PADDLEOCR_TOKEN", "")
+            self.ocr_client = PaddleOCRCloudClient(token=token) if token else PaddleOCRCloudClient(token="")
+            self.ocr_ready = bool(token)
         except Exception as e:
-            self.ocr_status = "error"
+            self.ocr_ready = False
             logger.warning("OCR 初始化失败: %s", e)
 
     def _init_translator(self):
         api_key = get_env_api_key() or self.config.get("deepseek_api_key", "")
-        base_url = self.config.get("deepseek_base_url", "https://api.deepseek.com")
         self.translator = DeepSeekTranslator(
             api_key=api_key,
-            base_url=base_url,
+            base_url=self.config.get("deepseek_base_url", "https://api.deepseek.com"),
             model=self.config.get("translation_model", "deepseek-v4-flash"),
         )
 
-    # ==================== UI 构建 ====================
+    # ==================== UI ====================
 
     def _init_ui(self):
+        app.setStyleSheet(STYLE)
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # --- Toolbar ---
-        toolbar = QHBoxLayout()
+        # ---- 左侧工具栏 ----
+        self._build_sidebar(root)
+
+        # ---- 中间主区域 ----
+        self._build_main_area(root)
+
+        # ---- 右侧面板 ----
+        self._build_right_panel(root)
+
+    def _build_sidebar(self, root):
+        sidebar = QFrame()
+        sidebar.setFixedWidth(SIDEBAR_W)
+        sidebar.setStyleSheet(f"background: {C_SIDEBAR}; border: none;")
+        sl = QVBoxLayout(sidebar)
+        sl.setContentsMargins(10, 14, 10, 14)
+        sl.setSpacing(8)
+
+        btn_style = f"""
+            QPushButton {{
+                background: {C_SIDEBAR_BTN}; border: none; border-radius: 6px;
+                color: #c5c0b8; font-size: 12px; padding: 9px 8px; text-align: left;
+            }}
+            QPushButton:hover {{ background: {C_SIDEBAR_BTN_HOVER}; color: #fff; }}
+        """
+        primary_style = f"""
+            QPushButton {{
+                background: {C_SIDEBAR_PRIMARY}; border: none; border-radius: 8px;
+                color: #fff; font-size: 14px; font-weight: bold;
+                padding: 14px 10px;
+            }}
+            QPushButton:hover {{ background: {C_SIDEBAR_PRIMARY_HOVER}; }}
+        """
+
         self.btn_open = QPushButton("选择图片")
+        self.btn_open.setStyleSheet(btn_style)
         self.btn_open.clicked.connect(self._open_image)
+        sl.addWidget(self.btn_open)
+
         self.btn_paste = QPushButton("从剪贴板粘贴")
+        self.btn_paste.setStyleSheet(btn_style)
         self.btn_paste.clicked.connect(self._paste_from_clipboard)
+        sl.addWidget(self.btn_paste)
+
+        sl.addSpacing(12)
+
         self.btn_process = QPushButton("开始处理")
+        self.btn_process.setStyleSheet(primary_style)
         self.btn_process.clicked.connect(self._start_processing)
-        self.btn_process.setEnabled(False)
-        self.btn_save_text = QPushButton("导出文本")
-        self.btn_save_text.clicked.connect(self._export_text)
-        self.btn_save_text.setEnabled(False)
+        sl.addWidget(self.btn_process)
 
-        toolbar.addWidget(self.btn_open)
-        toolbar.addWidget(self.btn_paste)
-        toolbar.addWidget(self.btn_process)
-        toolbar.addWidget(self.btn_save_text)
-        toolbar.addStretch()
-        main_layout.addLayout(toolbar)
+        sl.addStretch()
 
-        # --- Center: Splitter ---
-        splitter = QSplitter(Qt.Horizontal)
+        self.btn_export = QPushButton("导出文本")
+        self.btn_export.setStyleSheet(btn_style)
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self._export_text)
+        sl.addWidget(self.btn_export)
 
-        # 左侧：带文字框的图片预览
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setStyleSheet(btn_style)
+        self.btn_settings.clicked.connect(self._show_settings)
+        sl.addWidget(self.btn_settings)
+
+        root.addWidget(sidebar)
+
+    def _build_main_area(self, root):
+        self.main_area = QFrame()
+        self.main_area.setStyleSheet(f"background: {C_MAIN_BG}; border: none;")
+        ml = QVBoxLayout(self.main_area)
+        ml.setContentsMargins(8, 8, 8, 6)
+        ml.setSpacing(0)
+
+        # 图片预览（可滚动）
         self.image_preview = ImagePreviewWidget()
         self.image_preview.hovered.connect(self._on_box_hovered)
         self.image_preview.unhovered.connect(self._on_box_unhovered)
-        splitter.addWidget(self.image_preview)
+        ml.addWidget(self.image_preview, 1)
 
-        # 右侧：标签页
-        self.tabs = QTabWidget()
+        # 提示条
+        self.hint_bar = QLabel("Ctrl+V 粘贴图片  |  选择图片后点击 ▶ 开始处理")
+        self.hint_bar.setAlignment(Qt.AlignCenter)
+        self.hint_bar.setStyleSheet(f"""
+            color: {C_HINT}; font-size: 11px;
+            padding: 6px; background: transparent; border: none;
+        """)
+        ml.addWidget(self.hint_bar)
 
-        self._create_settings_tab()
-        self.tabs.addTab(self.settings_tab, "设置")
+        # 进度条
+        self.progress = QProgressBar()
+        self.progress.setMaximum(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(3)
+        self.progress.setStyleSheet(f"""
+            QProgressBar {{ background: transparent; border: none; }}
+            QProgressBar::chunk {{ background: {C_PANEL_ACCENT}; border-radius: 1px; }}
+        """)
+        self.progress.hide()
+        ml.addWidget(self.progress)
 
-        self._create_results_tab()
-        self.tabs.addTab(self.results_tab, "识别结果")
+        root.addWidget(self.main_area, 1)
 
-        splitter.addWidget(self.tabs)
-        splitter.setSizes([600, 600])
-        main_layout.addWidget(splitter)
+    def _build_right_panel(self, root):
+        self.right_panel = QFrame()
+        self.right_panel.setFixedWidth(PANEL_W)
+        self.right_panel.setStyleSheet(f"""
+            QFrame {{ background: {C_PANEL_BG}; border: none; }}
+        """)
 
-        # --- Status bar ---
-        self.status_bar = QStatusBar()
-        self.setStatusBar(self.status_bar)
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setMaximum(3)
-        self.progress_bar.setVisible(False)
-        self.status_bar.addPermanentWidget(self.progress_bar)
+        rl = QVBoxLayout(self.right_panel)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
 
-        self._update_status_bar()
+        splitter = QSplitter(Qt.Vertical)
 
-    def _create_settings_tab(self):
-        self.settings_tab = QWidget()
-        layout = QVBoxLayout(self.settings_tab)
+        # ---- 上半：译文浮窗 ----
+        trans_panel = QFrame()
+        tpl = QVBoxLayout(trans_panel)
+        tpl.setContentsMargins(16, 10, 16, 6)
 
-        ocr_group = QGroupBox("OCR 设置 - PaddleOCR Cloud")
-        ocr_layout = QVBoxLayout(ocr_group)
+        self.trans_title = QLabel("译文")
+        self.trans_title.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; font-weight: bold;")
+        tpl.addWidget(self.trans_title)
 
-        tk = QHBoxLayout()
-        tk.addWidget(QLabel("Token:"))
-        self.input_token = QLineEdit()
-        self.input_token.setEchoMode(QLineEdit.Password)
-        self.input_token.setPlaceholderText("从 AI Studio 获取")
-        tk.addWidget(self.input_token)
-        ocr_layout.addLayout(tk)
+        self.trans_text = QLabel("将鼠标悬停在图片上的文字框")
+        self.trans_text.setWordWrap(True)
+        self.trans_text.setAlignment(Qt.AlignTop)
+        self.trans_text.setStyleSheet(f"color: {C_TEXT}; font-size: 18px; line-height: 1.3;")
+        tpl.addWidget(self.trans_text, 1)
 
-        tk_hint = QLabel(
-            "获取地址：<a href='https://aistudio.baidu.com/paddleocr/task/setting'>"
-            "aistudio.baidu.com/paddleocr/task/setting</a>"
-            "  | 每日免费 3,000 页"
-        )
-        tk_hint.setOpenExternalLinks(True)
-        tk_hint.setStyleSheet("color: #888; font-size: 11px;")
-        ocr_layout.addWidget(tk_hint)
+        self.orig_label = QLabel("")
+        self.orig_label.setWordWrap(True)
+        self.orig_label.setStyleSheet(f"color: {C_TEXT_SECONDARY}; font-size: 13px;")
+        tpl.addWidget(self.orig_label)
 
-        layout.addWidget(ocr_group)
+        splitter.addWidget(trans_panel)
 
-        trans_group = QGroupBox("翻译设置 - DeepSeek")
-        trans_layout = QVBoxLayout(trans_group)
-        r3 = QHBoxLayout()
-        r3.addWidget(QLabel("API Key:"))
-        self.input_api_key = QLineEdit()
-        self.input_api_key.setEchoMode(QLineEdit.Password)
-        self.input_api_key.setPlaceholderText("输入 DeepSeek API Key")
-        self.input_api_key.textChanged.connect(
-            lambda v: self._on_config_change("deepseek_api_key", v)
-        )
-        r3.addWidget(self.input_api_key)
-        trans_layout.addLayout(r3)
-        r4 = QHBoxLayout()
-        r4.addWidget(QLabel("Base URL:"))
-        self.input_base_url = QLineEdit()
-        self.input_base_url.setText(
-            self.config.get("deepseek_base_url", "https://api.deepseek.com")
-        )
-        self.input_base_url.textChanged.connect(
-            lambda v: self._on_config_change("deepseek_base_url", v)
-        )
-        r4.addWidget(self.input_base_url)
-        trans_layout.addLayout(r4)
-        layout.addWidget(trans_group)
+        # ---- 下半：识别结果表格 ----
+        table_frame = QFrame()
+        tbp = QVBoxLayout(table_frame)
+        tbp.setContentsMargins(8, 0, 8, 8)
 
-        out_group = QGroupBox("输出设置")
-        out_layout = QVBoxLayout(out_group)
-        r5 = QHBoxLayout()
-        r5.addWidget(QLabel("字体大小:"))
-        self.spin_font = QSpinBox()
-        self.spin_font.setRange(8, 48)
-        self.spin_font.setValue(self.config.get("default_font_size", 20))
-        self.spin_font.valueChanged.connect(
-            lambda v: self._on_config_change("default_font_size", v)
-        )
-        r5.addWidget(self.spin_font)
-        r5.addStretch()
-        out_layout.addLayout(r5)
-        layout.addWidget(out_group)
-
-        layout.addStretch()
-        self.btn_save_config = QPushButton("保存配置")
-        self.btn_save_config.clicked.connect(lambda: self._save_config_to_file())
-        layout.addWidget(self.btn_save_config)
-
-    def _create_results_tab(self):
-        self.results_tab = QWidget()
-        layout = QVBoxLayout(self.results_tab)
+        header = QLabel("识别结果")
+        header.setStyleSheet(f"color: {C_TEXT_SECONDARY}; font-size: 11px; font-weight: bold; padding: 4px 4px;")
+        tbp.addWidget(header)
 
         self.table = QTableWidget()
         self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels([
-            "序号", "原文（日文）", "译文（中文）"
-        ])
+        self.table.setHorizontalHeaderLabels(["#", "原文", "译文"])
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 40)
+        self.table.setColumnWidth(0, 36)
         self.table.setEditTriggers(QTableWidget.DoubleClicked)
         self.table.setWordWrap(True)
         self.table.setTextElideMode(Qt.ElideNone)
-        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.currentCellChanged.connect(self._on_table_row_changed)
-        layout.addWidget(self.table)
+        self.table.setStyleSheet(f"""
+            QTableWidget {{
+                background: transparent; border: none; gridline-color: {C_MAIN_BORDER};
+            }}
+            QTableWidget::item {{
+                padding: 6px 8px; color: {C_TEXT}; font-size: 14px;
+            }}
+            QTableWidget::item:selected {{
+                background: {C_PANEL_ACCENT}; color: #fff;
+            }}
+            QHeaderView::section {{
+                background: transparent; border: none;
+                border-bottom: 1px solid {C_MAIN_BORDER};
+                padding: 6px 8px; color: {C_TEXT_SECONDARY};
+                font-size: 12px; font-weight: bold;
+            }}
+        """)
+        self.table.verticalHeader().setVisible(False)
+        tbp.addWidget(self.table)
 
-        hint = QLabel(
-            "提示：鼠标悬停图片上的文字框可高亮对应行；"
-            "点击表格行可高亮图片上的对应框；"
-            "Ctrl+V 可从剪贴板粘贴图片"
-        )
-        hint.setStyleSheet("color: #888; font-size: 11px;")
-        layout.addWidget(hint)
+        splitter.addWidget(table_frame)
+        splitter.setSizes([130, 500])
 
-    # ==================== 图片框 / 表格 联动 ====================
+        rl.addWidget(splitter, 1)
 
-    def _on_box_hovered(self, idx: int):
-        """图片上的框被悬停 → 高亮表格对应行"""
+        root.addWidget(self.right_panel)
+
+    # ==================== 右侧面板切换 ====================
+
+    # ==================== 图片框 / 译文浮窗联动 ====================
+
+    def _on_box_hovered(self, idx: int, trans: str):
+        # 显示原文 + 译文
+        if idx < len(self.ocr_results):
+            orig = self.ocr_results[idx]['text']
+            self.orig_label.setText(orig)
+            self.trans_title.setText(f"译文  #{idx + 1}")
+        else:
+            self.orig_label.setText("")
+            self.trans_title.setText("译文")
+
+        self.trans_text.setText(trans if trans else "（翻译未完成）")
+
+        # 高亮表格
         if idx < self.table.rowCount():
             self.table.selectRow(idx)
-            self.table.scrollToItem(
-                self.table.item(idx, 0),
-                QTableWidget.PositionAtCenter,
-            )
 
     def _on_box_unhovered(self):
-        """鼠标离开所有框 → 取消表格选择"""
+        self.trans_title.setText("译文")
+        self.trans_text.setText("将鼠标悬停在图片上的文字框")
+        self.orig_label.setText("")
         self.table.clearSelection()
+        self.image_preview.clear_highlight()
 
-    def _on_table_row_changed(self, row: int, _col: int, _prev_row: int, _prev_col: int):
-        """表格行被选中 → 高亮图片上的对应框"""
+    def _on_table_row_changed(self, row: int, _col: int, _pr: int, _pc: int):
         if row >= 0:
             self.image_preview.highlight_box(row)
         else:
             self.image_preview.clear_highlight()
 
-    # ==================== 剪贴板粘贴 ====================
+    # ==================== 剪贴板 ====================
 
     def _paste_from_clipboard(self):
-        clipboard = QApplication.clipboard()
-        mime = clipboard.mimeData()
-
+        cb = QApplication.clipboard()
+        mime = cb.mimeData()
         if mime.hasImage():
-            image = clipboard.image()
-            if image.isNull():
+            img = cb.image()
+            if img.isNull():
                 QMessageBox.warning(self, "提示", "剪贴板中没有有效图片")
                 return
-            # 保存到临时文件
-            import tempfile
             tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
             tmp.close()
-            image.save(tmp.name, "PNG")
+            img.save(tmp.name, "PNG")
             self._load_image(tmp.name)
         elif mime.hasUrls():
-            # 剪贴板中有文件路径
-            urls = mime.urls()
-            path = urls[0].toLocalFile()
+            path = mime.urls()[0].toLocalFile()
             if os.path.isfile(path):
                 self._load_image(path)
             else:
                 QMessageBox.warning(self, "提示", "剪贴板中没有有效的图片文件")
         else:
-            QMessageBox.warning(
-                self, "提示",
-                "剪贴板中没有图片\n（请先截图或复制图片到剪贴板）"
-            )
+            QMessageBox.warning(self, "提示", "剪贴板中没有图片\n（请先截图或复制图片）")
 
     def keyPressEvent(self, event):
         if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_V:
@@ -507,139 +745,98 @@ class MainWindow(QMainWindow):
         else:
             super().keyPressEvent(event)
 
-    # ==================== 事件处理 ====================
+    # ==================== 业务逻辑 ====================
 
-    def _on_config_change(self, key, value):
-        self.config[key] = value
-        if key == "deepseek_api_key":
-            self.translator.api_key = value
-        elif key == "deepseek_base_url":
-            self.translator.base_url = value
-
-    def _save_config_to_file(self):
-        self.config["ocr_cloud_token"] = self.input_token.text()
-        save_config(self.config)
-        QMessageBox.information(self, "配置", "配置已保存到文件")
-
-    def _apply_config(self):
-        api_key = get_env_api_key() or self.config.get("deepseek_api_key", "")
-        if api_key and not self.input_api_key.text():
-            self.input_api_key.setText(api_key)
-        token = self.config.get("ocr_cloud_token", "") or os.getenv("PADDLEOCR_TOKEN", "")
-        if token:
-            self.input_token.setText(token)
-
-    def _update_status_bar(self):
-        if self.ocr_status == "ready":
-            self.status_bar.showMessage(
-                "就绪 | OCR: PaddleOCR Cloud | 翻译: DeepSeek V4 Flash | Ctrl+V 粘贴图片"
-            )
-        elif self.ocr_status == "unconfigured":
-            self.status_bar.showMessage(
-                "就绪 | 请配置 PaddleOCR Cloud Token | 翻译: DeepSeek V4 Flash"
-            )
-        else:
-            self.status_bar.showMessage("就绪 | OCR: 未就绪")
+    def _show_settings(self):
+        dlg = SettingsDialog(self.config, self)
+        if dlg.exec_() == QDialog.Accepted:
+            self.config = load_config()
+            self._init_ocr()
+            self._init_translator()
 
     def _load_image(self, file_path: str):
         self.image_path = file_path
+        self.ocr_results = []
+        self.translations = []
+        self.canvas = None
         self.image_preview.set_image(file_path)
-        self.image_preview.set_boxes([])
-        self.btn_process.setEnabled(True)
-        self.status_bar.showMessage(f"已选择: {os.path.basename(file_path)}")
+        self.hint_bar.setText(f"已选择: {os.path.basename(file_path)}  |  点击 开始处理")
 
     def _open_image(self):
         exts = ' '.join('*' + e for e in SUPPORTED_IMAGE_FORMATS)
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "选择图片", "", f"图片文件 ({exts})"
-        )
-        if file_path:
-            self._load_image(file_path)
+        path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", f"图片 ({exts})")
+        if path:
+            self._load_image(path)
 
     def _start_processing(self):
         if not self.image_path:
-            QMessageBox.warning(self, "提示", "请先选择一张图片")
             return
 
-        token = self.input_token.text() or os.getenv("PADDLEOCR_TOKEN", "")
+        token = self.config.get("ocr_cloud_token", "") or os.getenv("PADDLEOCR_TOKEN", "")
         if not token:
-            QMessageBox.warning(
-                self, "提示",
-                "请先在设置中配置 PaddleOCR Cloud Token\n"
-                "获取地址：https://aistudio.baidu.com/paddleocr/task/setting"
-            )
-            self.tabs.setCurrentIndex(0)
+            QMessageBox.warning(self, "提示", "请在设置中配置 PaddleOCR Token")
+            self._show_settings()
             return
-        self.ocr_client = PaddleOCRCloudClient(token=token)
-        self.ocr_client.set_progress_callback(
-            lambda state, msg: self.status_bar.showMessage(
-                f"[PaddleOCR Cloud] {msg}"
-            )
-        )
 
-        api_key = self.input_api_key.text() or get_env_api_key()
+        api_key = self.config.get("deepseek_api_key", "") or get_env_api_key()
         if not api_key:
-            QMessageBox.warning(self, "提示", "请先设置 DeepSeek API Key")
-            self.tabs.setCurrentIndex(0)
+            QMessageBox.warning(self, "提示", "请在设置中配置 DeepSeek API Key")
+            self._show_settings()
             return
-        self.translator.api_key = api_key
-        self.translator.base_url = self.input_base_url.text() or "https://api.deepseek.com"
 
-        self.renderer.default_font_size = self.spin_font.value()
-        self.renderer.max_font_size = self.spin_font.value() + 8
-
+        self._processing = True
         self.btn_process.setEnabled(False)
         self.btn_open.setEnabled(False)
         self.btn_paste.setEnabled(False)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
+        self.progress.show()
+        self.hint_bar.setText("处理中...")
+        self.image_preview.set_processing(True)
+
+        self.ocr_client = PaddleOCRCloudClient(token=token)
+        self.ocr_client.set_progress_callback(
+            lambda s, m: self.hint_bar.setText(f"[{s}] {m}")
+        )
+        self.translator.api_key = api_key
 
         self.thread = ProcessingThread(
-            self.image_path, self.ocr_client,
-            self.translator, self.renderer,
+            self.image_path, self.ocr_client, self.translator, self.renderer,
         )
-        self.thread.progress.connect(self._on_progress)
-        self.thread.step_progress.connect(
-            lambda cur, total: self.progress_bar.setValue(cur)
-        )
+        self.thread.progress.connect(lambda m: self.hint_bar.setText(m))
         self.thread.finished.connect(self._on_finished)
         self.thread.error.connect(self._on_error)
         self.thread.start()
 
-    def _on_progress(self, msg):
-        self.status_bar.showMessage(msg)
-
     def _on_finished(self, result):
+        self._processing = False
         self.btn_process.setEnabled(True)
         self.btn_open.setEnabled(True)
         self.btn_paste.setEnabled(True)
-        self.btn_save_text.setEnabled(True)
-        self.progress_bar.setVisible(False)
-        self.status_bar.showMessage("处理完成！鼠标悬停图片文字框可查看对应关系")
+        self.btn_export.setEnabled(True)
+        self.progress.hide()
+        self.hint_bar.setText("处理完成！鼠标悬停图片文字框可查看对应译文")
+        self.image_preview.set_processing(False)
 
         self.ocr_results = result['ocr_results']
         self.translations = result['translations']
         self.canvas = result['canvas']
 
-        # 更新图片上的文字框
         boxes = [item['bbox'] for item in self.ocr_results]
-        self.image_preview.set_boxes(boxes)
-
+        self.image_preview.set_results(boxes, self.translations)
         self._update_table()
 
     def _on_error(self, msg):
+        self._processing = False
         self.btn_process.setEnabled(True)
         self.btn_open.setEnabled(True)
         self.btn_paste.setEnabled(True)
-        self.progress_bar.setVisible(False)
-        self.status_bar.showMessage(f"处理失败: {msg}")
+        self.progress.hide()
+        self.image_preview.set_processing(False)
+        self.hint_bar.setText(f"处理失败: {msg}")
         QMessageBox.critical(self, "处理失败", msg)
 
     def _update_table(self):
         self.table.setRowCount(len(self.ocr_results))
-        for i, (item, trans) in enumerate(
-            zip(self.ocr_results, self.translations)
-        ):
+        for i, (item, trans) in enumerate(zip(self.ocr_results, self.translations)):
             seq = QTableWidgetItem(str(i + 1))
             seq.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(i, 0, seq)
@@ -647,34 +844,46 @@ class MainWindow(QMainWindow):
             self.table.setItem(i, 2, QTableWidgetItem(trans))
 
     def _export_text(self):
-        if not self.ocr_results:
+        if not self.ocr_results or not self.image_path:
             return
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "导出识别结果", "ocr_results.txt",
-            "文本文件 (*.txt)"
-        )
-        if not file_path:
-            return
+        base = os.path.splitext(os.path.basename(self.image_path))[0]
+        out_dir = os.path.dirname(self.image_path)
 
-        with open(file_path, "w", encoding="utf-8") as f:
+        txt_path = os.path.join(out_dir, f"{base}_ocr.txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
             f.write("原文：\n")
             for item in self.ocr_results:
-                text = item['text']
-                f.write(f"{text}\n\n")
-
+                f.write(f"{item['text']}\n\n")
             f.write("翻译：\n")
-            for trans in self.translations:
-                text = trans.replace('\\n', '\n')
-                f.write(f"{text}\n\n")
+            for t in self.translations:
+                f.write(f"{t.replace(chr(92)+'n', chr(10))}\n\n")
 
-        self.status_bar.showMessage(f"已导出: {file_path}")
+        img_path = os.path.join(out_dir, f"{base}_translated.png")
+        if self.canvas:
+            self.canvas.save(img_path, "PNG")
+
+        self.hint_bar.setText(
+            f"已导出: {os.path.basename(txt_path)}  +  {os.path.basename(img_path)}"
+        )
+
+    def _apply_config(self):
+        api_key = get_env_api_key() or self.config.get("deepseek_api_key", "")
+        self.translator.api_key = api_key
+        token = self.config.get("ocr_cloud_token", "") or os.getenv("PADDLEOCR_TOKEN", "")
+        if token:
+            self.ocr_client = PaddleOCRCloudClient(token=token)
+            self.ocr_ready = True
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.image_preview._recalc()
 
 
 def main():
+    global app
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei", 10))
-
+    app.setFont(QFont("Microsoft YaHei", 12))
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())
