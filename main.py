@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QFileDialog, QProgressBar, QLineEdit,
     QMessageBox, QStatusBar, QTableWidget, QTableWidgetItem,
     QHeaderView, QDialog, QFormLayout, QDialogButtonBox,
-    QScrollArea, QSizePolicy, QFrame,
+    QScrollArea, QSizePolicy, QFrame, QSplitter,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRect, QPoint, QSize, QTimer
 from PyQt5.QtGui import (
@@ -63,8 +63,8 @@ C_BOX_COLORS = [
 C_BOX_HIGHLIGHT = QColor(195, 155, 105, 200)
 C_BOX_HOVER = QColor(195, 155, 105, 140)
 
-SIDEBAR_W = 130
-PANEL_W = 360
+SIDEBAR_W = 110
+PANEL_W = 420
 
 STYLE = f"""
 QMainWindow {{
@@ -288,7 +288,7 @@ class ImagePreviewWidget(QWidget):
         font = QFont("Microsoft YaHei", 16)
         p.setFont(font)
         fm = p.fontMetrics()
-        max_w = min(fm.horizontalAdvance(text) + 24, 360)
+        max_w = min(fm.horizontalAdvance(text) + 24, 300)
         avg_cw = max(1, fm.horizontalAdvance("あ"))
         chars_per_line = max(1, int((max_w - 16) / avg_cw))
         wrapped = ""
@@ -302,6 +302,11 @@ class ImagePreviewWidget(QWidget):
         wrapped += line
 
         lines = wrapped.split("\n")
+        MAX_LINES = 8
+        if len(lines) > MAX_LINES:
+            lines = lines[:MAX_LINES]
+            lines[-1] += "…"
+
         lh = fm.height() + 2
         total_h = lh * len(lines) + 12
         actual_w = min(max(fm.horizontalAdvance(l) for l in lines) + 16, max_w)
@@ -450,7 +455,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Comic OCR Translator")
         self.setMinimumSize(1100, 650)
-        self.resize(1500, 840)
+        self.resize(1600, 880)
 
         self.config = load_config()
         self.image_path = ""
@@ -511,8 +516,8 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(SIDEBAR_W)
         sidebar.setStyleSheet(f"background: {C_SIDEBAR}; border: none;")
         sl = QVBoxLayout(sidebar)
-        sl.setContentsMargins(10, 14, 10, 14)
-        sl.setSpacing(8)
+        sl.setContentsMargins(8, 14, 8, 14)
+        sl.setSpacing(6)
 
         btn_style = f"""
             QPushButton {{
@@ -617,18 +622,18 @@ class MainWindow(QMainWindow):
         tpl.setContentsMargins(16, 10, 16, 6)
 
         self.trans_title = QLabel("译文")
-        self.trans_title.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; font-weight: bold;")
+        self.trans_title.setStyleSheet(f"color: {C_TEXT}; font-size: 16px; font-weight: bold;")
         tpl.addWidget(self.trans_title)
 
         self.trans_text = QLabel("将鼠标悬停在图片上的文字框")
         self.trans_text.setWordWrap(True)
         self.trans_text.setAlignment(Qt.AlignTop)
-        self.trans_text.setStyleSheet(f"color: {C_TEXT}; font-size: 18px; line-height: 1.3;")
+        self.trans_text.setStyleSheet(f"color: {C_TEXT}; font-size: 22px; line-height: 1.4;")
         tpl.addWidget(self.trans_text, 1)
 
         self.orig_label = QLabel("")
         self.orig_label.setWordWrap(True)
-        self.orig_label.setStyleSheet(f"color: {C_TEXT_SECONDARY}; font-size: 13px;")
+        self.orig_label.setStyleSheet(f"color: {C_TEXT_SECONDARY}; font-size: 15px;")
         tpl.addWidget(self.orig_label)
 
         splitter.addWidget(trans_panel)
@@ -661,7 +666,7 @@ class MainWindow(QMainWindow):
                 background: transparent; border: none; gridline-color: {C_MAIN_BORDER};
             }}
             QTableWidget::item {{
-                padding: 6px 8px; color: {C_TEXT}; font-size: 14px;
+                padding: 6px 8px; color: {C_TEXT}; font-size: 16px;
             }}
             QTableWidget::item:selected {{
                 background: {C_PANEL_ACCENT}; color: #fff;
@@ -670,14 +675,14 @@ class MainWindow(QMainWindow):
                 background: transparent; border: none;
                 border-bottom: 1px solid {C_MAIN_BORDER};
                 padding: 6px 8px; color: {C_TEXT_SECONDARY};
-                font-size: 12px; font-weight: bold;
+                font-size: 13px; font-weight: bold;
             }}
         """)
         self.table.verticalHeader().setVisible(False)
         tbp.addWidget(self.table)
 
         splitter.addWidget(table_frame)
-        splitter.setSizes([130, 500])
+        splitter.setSizes([160, 460])
 
         rl.addWidget(splitter, 1)
 
